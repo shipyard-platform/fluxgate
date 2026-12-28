@@ -729,7 +729,13 @@ impl ProxyHttp for FluxgateProxy {
                     .sticky_key
                     .as_ref()
                     .and_then(|spec| Self::extract_sticky_value(session, spec));
-                let Some(sel) = pool.select(sticky_val.as_deref()) else {
+                let Some(sel) = crate::filters::gfeature::select(
+                    &pool,
+                    &session.req_header().headers,
+                    sticky_val.as_deref(),
+                )
+                .await
+                else {
                     return Self::send_static_response(session, 503, "Service Unavailable").await;
                 };
 

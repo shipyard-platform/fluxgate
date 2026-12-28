@@ -431,6 +431,15 @@ fn run_doctor_command(config_path: &Path) {
 fn main() {
     let cli = Cli::parse();
 
+    if matches!(
+        &cli.command,
+        Commands::Run { .. } | Commands::Validate { .. }
+    ) {
+        if let Err(err) = fluxgate::filters::gfeature::init() {
+            eprintln!("Invalid GFeature configuration: {err}");
+            process::exit(1);
+        }
+    }
     match cli.command {
         Commands::Version => {
             println!("fluxgate v{}", env!("CARGO_PKG_VERSION"));

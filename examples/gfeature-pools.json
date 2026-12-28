@@ -1,0 +1,11 @@
+{
+  "workspace-web": {
+    "enabled": false,
+    "endpoint": "https://accounts.svc.plus",
+    "cookie": "xc_session",
+    "flag": "xworkmate-web-canary-cohort",
+    "timeout_ms": 800,
+    "default_upstream": "stable",
+    "variants": {"stable": "stable", "canary": "canary"}
+  }
+}
