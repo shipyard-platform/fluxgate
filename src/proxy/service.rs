@@ -20,6 +20,7 @@ use pingora::protocols::{TcpKeepalive, ALPN};
 use pingora::proxy::FailToProxy;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -248,6 +249,44 @@ impl FluxgateProxy {
         Ok(true)
     }
 
+    async fn send_redirect_response(
+        session: &mut Session,
+        status: u16,
+        target: &str,
+    ) -> pingora::Result<bool> {
+        let mut resp = ResponseHeader::build(status, Some(2))?;
+        resp.insert_header("Location", target)?;
+        resp.insert_header("Content-Length", "0")?;
+        session.write_response_header(Box::new(resp), true).await?;
+        Ok(true)
+    }
+
+    async fn send_file_response(
+        session: &mut Session,
+        root: &Path,
+        req_path: &str,
+    ) -> pingora::Result<bool> {
+        let Some(file_path) = resolve_safe_file_path(root, req_path) else {
+            return Self::send_static_response(session, 404, "Not Found").await;
+        };
+        let Ok(content) = tokio::fs::read(&file_path).await else {
+            return Self::send_static_response(session, 404, "Not Found").await;
+        };
+        let content_type = content_type_for_path(&file_path);
+        let is_head = session.req_header().method == http::Method::HEAD;
+        let bytes = Bytes::from(content);
+        let mut resp = ResponseHeader::build(200, Some(2))?;
+        resp.insert_header("Content-Type", content_type)?;
+        resp.insert_header("Content-Length", bytes.len().to_string())?;
+        session
+            .write_response_header(Box::new(resp), is_head)
+            .await?;
+        if !is_head {
+            session.write_response_body(Some(bytes), true).await?;
+        }
+        Ok(true)
+    }
+
     async fn send_json_error_response(
         session: &mut Session,
         status: u16,
@@ -275,6 +314,51 @@ impl FluxgateProxy {
             session.write_response_body(Some(bytes), true).await?;
         }
         Ok(true)
+    }
+}
+
+pub fn resolve_safe_file_path(root: &Path, req_path: &str) -> Option<PathBuf> {
+    if req_path.contains('\0') {
+        return None;
+    }
+    let rel = req_path.trim_start_matches('/');
+    let mut candidate = root.to_path_buf();
+    for component in Path::new(rel).components() {
+        match component {
+            Component::Normal(seg) => candidate.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    let canonical_root = std::fs::canonicalize(root).ok()?;
+    if candidate.is_dir() {
+        candidate.push("index.html");
+    }
+    let canonical_file = std::fs::canonicalize(&candidate).ok()?;
+    if !canonical_file.starts_with(&canonical_root) || !canonical_file.is_file() {
+        return None;
+    }
+    Some(canonical_file)
+}
+
+pub fn content_type_for_path(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("svg") => "image/svg+xml",
+        Some("ico") => "image/x-icon",
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("css") => "text/css; charset=utf-8",
+        Some("js") => "application/javascript; charset=utf-8",
+        Some("json") => "application/json; charset=utf-8",
+        Some("html") | Some("htm") => "text/html; charset=utf-8",
+        Some("txt") => "text/plain; charset=utf-8",
+        Some("wasm") => "application/wasm",
+        _ => "application/octet-stream",
     }
 }
 
@@ -581,6 +665,14 @@ impl ProxyHttp for FluxgateProxy {
                     }
                 }
                 Self::send_static_response(session, status, &body).await
+            }
+            RouteResolution::Redir { target, status } => {
+                ctx.route_label = "redirect";
+                Self::send_redirect_response(session, status, &target).await
+            }
+            RouteResolution::FileServer { root, path } => {
+                ctx.route_label = "file_server";
+                Self::send_file_response(session, &root, &path).await
             }
             RouteResolution::NotFound => {
                 ctx.route_label = "not_found";

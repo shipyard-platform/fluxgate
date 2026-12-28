@@ -189,6 +189,9 @@ pub enum Directive {
     ReverseProxy(ReverseProxyConfig),
     HybridProxy(HybridProxyConfig),
     Respond(RespondConfig),
+    Redir(RedirConfig),
+    Root(PathBuf),
+    FileServer,
     SurfaceGuard(SurfaceGuardConfig),
     OidcJwks(OidcJwksConfig),
     RateLimit(RateLimitConfig),
@@ -470,6 +473,12 @@ impl Default for TransportConfig {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RespondConfig {
     pub body: String,
+    pub status: u16,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RedirConfig {
+    pub target: String,
     pub status: u16,
 }
 

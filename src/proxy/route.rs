@@ -8,7 +8,7 @@ use crate::proxy::rewrite::{rebuild_uri, remove_query_param, strip_path_prefix};
 use crate::telemetry::CompiledOtelTrace;
 use http::Uri;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -129,6 +129,8 @@ pub enum RouteAction {
     ReverseProxy(ReverseProxyConfig),
     HybridProxy(Arc<CompiledHybridPool>),
     Respond(RespondConfig),
+    Redir(RedirConfig),
+    FileServer { root: PathBuf },
 }
 
 #[derive(Debug, Clone)]
@@ -151,6 +153,14 @@ pub enum RouteResolution {
     Respond {
         status: u16,
         body: String,
+    },
+    Redir {
+        target: String,
+        status: u16,
+    },
+    FileServer {
+        root: PathBuf,
+        path: String,
     },
     NotFound,
 }
@@ -232,11 +242,15 @@ impl CompiledSite {
         let mut otel_trace: Option<CompiledOtelTrace> = None;
         let mut routes = Vec::new();
         let mut fallback = None;
+        let mut site_root: Option<PathBuf> = None;
 
         let site_label = site.hosts.first().map(String::as_str).unwrap_or("*");
 
         for directive in &site.directives {
             match directive {
+                Directive::Root(path) => {
+                    site_root = Some(path.clone());
+                }
                 Directive::SurfaceGuard(sg) => {
                     let merged = surface_guard_cfg.get_or_insert_with(SurfaceGuardConfig::default);
                     if sg.preset.is_some() {
@@ -273,6 +287,7 @@ impl CompiledSite {
                         },
                         route_idx,
                         site_label,
+                        site_root.as_deref(),
                         directives,
                     ) {
                         routes.push(block);
@@ -292,6 +307,7 @@ impl CompiledSite {
                         },
                         route_idx,
                         site_label,
+                        site_root.as_deref(),
                         directives,
                     ) {
                         routes.push(block);
@@ -333,6 +349,36 @@ impl CompiledSite {
                 }
                 Directive::Respond(resp) => {
                     fallback = Some(resp.clone());
+                }
+                Directive::Redir(redir) => {
+                    routes.push(CompiledRouteBlock {
+                        kind: RouteBlockKind::Handle { matcher: None },
+                        route_key: "/".to_string(),
+                        query_removals: Vec::new(),
+                        inner_rewrites: Vec::new(),
+                        surface_guard: None,
+                        oidc_jwks: None,
+                        rate_limit: None,
+                        error_envelope: None,
+                        otel_trace: None,
+                        action: RouteAction::Redir(redir.clone()),
+                    });
+                }
+                Directive::FileServer => {
+                    routes.push(CompiledRouteBlock {
+                        kind: RouteBlockKind::Handle { matcher: None },
+                        route_key: "/".to_string(),
+                        query_removals: Vec::new(),
+                        inner_rewrites: Vec::new(),
+                        surface_guard: None,
+                        oidc_jwks: None,
+                        rate_limit: None,
+                        error_envelope: None,
+                        otel_trace: None,
+                        action: RouteAction::FileServer {
+                            root: site_root.clone().unwrap_or_else(|| PathBuf::from(".")),
+                        },
+                    });
                 }
                 Directive::UriQueryRemove { .. } => {}
             }
@@ -473,6 +519,18 @@ impl CompiledSite {
                         body: resp.body.clone(),
                     };
                 }
+                RouteAction::Redir(redir) => {
+                    return RouteResolution::Redir {
+                        target: redir.target.clone(),
+                        status: redir.status,
+                    };
+                }
+                RouteAction::FileServer { root } => {
+                    return RouteResolution::FileServer {
+                        root: root.clone(),
+                        path: current_path,
+                    };
+                }
             }
         }
 
@@ -574,6 +632,7 @@ fn compile_block(
     kind: RouteBlockKind,
     route_idx: usize,
     site_label: &str,
+    site_root: Option<&Path>,
     directives: &[Directive],
 ) -> Option<CompiledRouteBlock> {
     let route_key = route_key_for_kind(&kind, route_idx);
@@ -584,10 +643,12 @@ fn compile_block(
     let mut rate_limit: Option<Arc<CompiledRateLimiter>> = None;
     let mut error_envelope: Option<CompiledErrorEnvelope> = None;
     let mut otel_trace: Option<CompiledOtelTrace> = None;
+    let mut local_root: Option<PathBuf> = site_root.map(Path::to_path_buf);
     let mut action = None;
 
     for d in directives {
         match d {
+            Directive::Root(path) => local_root = Some(path.clone()),
             Directive::UriQueryRemove { param } => query_removals.push(param.clone()),
             Directive::Rewrite { target, .. } => inner_rewrites.push(target.clone()),
             Directive::SurfaceGuard(sg) => {
@@ -620,6 +681,12 @@ fn compile_block(
                 )));
             }
             Directive::Respond(resp) => action = Some(RouteAction::Respond(resp.clone())),
+            Directive::Redir(redir) => action = Some(RouteAction::Redir(redir.clone())),
+            Directive::FileServer => {
+                action = Some(RouteAction::FileServer {
+                    root: local_root.clone().unwrap_or_else(|| PathBuf::from(".")),
+                });
+            }
             _ => {}
         }
     }
@@ -785,5 +852,143 @@ jp-xconnect-01.svc.plus jp-xconnect-02.svc.plus {
             }
             other => panic!("Expected Proxy, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_redir_and_file_server_parse_validate_resolve() {
+        use crate::config::validate::validate_config;
+        use crate::proxy::service::{content_type_for_path, resolve_safe_file_path};
+
+        let cfg_text = r#"
+example.com {
+    @old path /old
+    handle @old {
+        redir /new 301
+    }
+
+    @temp path /temp
+    handle @temp {
+        redir https://example.org/dest
+    }
+
+    handle_path /static/* {
+        root * /var/www/static
+        file_server
+    }
+
+    root /var/www/default
+    file_server
+}
+"#;
+        let mut tmp = NamedTempFile::new().unwrap();
+        tmp.write_all(cfg_text.as_bytes()).unwrap();
+        let mut parser = Parser::new();
+        let cfg = parser.parse_file(tmp.path()).unwrap();
+        validate_config(&cfg).unwrap();
+        let router = CompiledRouter::compile(&cfg);
+
+        match router.resolve("example.com", &"/old".parse().unwrap()) {
+            RouteResolution::Redir { target, status } => {
+                assert_eq!(target, "/new");
+                assert_eq!(status, 301);
+            }
+            other => panic!("Expected Redir 301, got {:?}", other),
+        }
+
+        match router.resolve("example.com", &"/temp".parse().unwrap()) {
+            RouteResolution::Redir { target, status } => {
+                assert_eq!(target, "https://example.org/dest");
+                assert_eq!(status, 302);
+            }
+            other => panic!("Expected Redir 302, got {:?}", other),
+        }
+
+        match router.resolve("example.com", &"/static/app.js".parse().unwrap()) {
+            RouteResolution::FileServer { root, path } => {
+                assert_eq!(root, PathBuf::from("/var/www/static"));
+                assert_eq!(path, "/app.js");
+            }
+            other => panic!("Expected FileServer, got {:?}", other),
+        }
+
+        match router.resolve("example.com", &"/favicon.ico".parse().unwrap()) {
+            RouteResolution::FileServer { root, path } => {
+                assert_eq!(root, PathBuf::from("/var/www/default"));
+                assert_eq!(path, "/favicon.ico");
+            }
+            other => panic!("Expected FileServer default, got {:?}", other),
+        }
+
+        // Invalid redir status code must fail validation
+        let bad_redir = r#"
+example.com {
+    redir /nope 200
+}
+"#;
+        let mut bad_tmp = NamedTempFile::new().unwrap();
+        bad_tmp.write_all(bad_redir.as_bytes()).unwrap();
+        let bad_cfg = Parser::new().parse_file(bad_tmp.path()).unwrap();
+        assert!(validate_config(&bad_cfg).is_err());
+
+        // Non-numeric redir status code must fail parsing
+        let bad_syntax = r#"
+example.com {
+    redir /nope abc
+}
+"#;
+        let mut bad_syntax_tmp = NamedTempFile::new().unwrap();
+        bad_syntax_tmp.write_all(bad_syntax.as_bytes()).unwrap();
+        assert!(Parser::new().parse_file(bad_syntax_tmp.path()).is_err());
+
+        // Path traversal guard for file_server
+        let dir = tempfile::tempdir().unwrap();
+        let asset = dir.path().join("logo.svg");
+        std::fs::write(&asset, "<svg/>").unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("index.html"), "<h1>hi</h1>").unwrap();
+
+        assert_eq!(
+            resolve_safe_file_path(dir.path(), "/logo.svg").unwrap(),
+            std::fs::canonicalize(&asset).unwrap()
+        );
+        assert_eq!(
+            resolve_safe_file_path(dir.path(), "/sub").unwrap(),
+            std::fs::canonicalize(sub.join("index.html")).unwrap()
+        );
+        assert!(resolve_safe_file_path(dir.path(), "/../etc/passwd").is_none());
+        assert!(resolve_safe_file_path(dir.path(), "/sub/../../etc/passwd").is_none());
+        assert!(resolve_safe_file_path(dir.path(), "/logo.svg\0.png").is_none());
+        assert!(resolve_safe_file_path(dir.path(), "/missing.txt").is_none());
+
+        // Content-Type inference
+        assert_eq!(content_type_for_path(Path::new("a.svg")), "image/svg+xml");
+        assert_eq!(content_type_for_path(Path::new("a.ico")), "image/x-icon");
+        assert_eq!(content_type_for_path(Path::new("a.png")), "image/png");
+        assert_eq!(content_type_for_path(Path::new("a.jpg")), "image/jpeg");
+        assert_eq!(
+            content_type_for_path(Path::new("a.css")),
+            "text/css; charset=utf-8"
+        );
+        assert_eq!(
+            content_type_for_path(Path::new("a.js")),
+            "application/javascript; charset=utf-8"
+        );
+        assert_eq!(
+            content_type_for_path(Path::new("a.json")),
+            "application/json; charset=utf-8"
+        );
+        assert_eq!(
+            content_type_for_path(Path::new("a.html")),
+            "text/html; charset=utf-8"
+        );
+        assert_eq!(
+            content_type_for_path(Path::new("a.txt")),
+            "text/plain; charset=utf-8"
+        );
+        assert_eq!(
+            content_type_for_path(Path::new("a.wasm")),
+            "application/wasm"
+        );
     }
 }

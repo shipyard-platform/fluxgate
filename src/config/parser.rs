@@ -887,6 +887,15 @@ impl Parser {
                     };
                     directives.push(Directive::Respond(RespondConfig { body, status }));
                 }
+                "redir" => {
+                    directives.push(Directive::Redir(self.parse_redir(cursor)?));
+                }
+                "root" => {
+                    directives.push(Directive::Root(self.parse_root(cursor)?));
+                }
+                "file_server" => {
+                    directives.push(Directive::FileServer);
+                }
                 other => {
                     return Err(FluxgateError::ConfigSyntax {
                         file: tok.file,
@@ -1066,6 +1075,15 @@ impl Parser {
                     };
                     directives.push(Directive::Respond(RespondConfig { body, status }));
                 }
+                "redir" => {
+                    directives.push(Directive::Redir(self.parse_redir(cursor)?));
+                }
+                "root" => {
+                    directives.push(Directive::Root(self.parse_root(cursor)?));
+                }
+                "file_server" => {
+                    directives.push(Directive::FileServer);
+                }
                 "surface_guard" => {
                     let sg = self.parse_surface_guard(cursor, tok)?;
                     directives.push(Directive::SurfaceGuard(sg));
@@ -1102,6 +1120,33 @@ impl Parser {
             line: tok.line,
             msg: "Unclosed block, expected '}'".to_string(),
         })
+    }
+
+    fn parse_redir(&self, cursor: &mut TokenCursor) -> Result<RedirConfig> {
+        let target = cursor.expect_word("redir target")?.kind_word();
+        let status = match cursor.peek_kind() {
+            Some(TokenKind::Word(_)) => {
+                let status_tok = cursor.next().unwrap();
+                let raw = status_tok.kind_word();
+                raw.parse::<u16>().map_err(|_| FluxgateError::ConfigSyntax {
+                    file: status_tok.file,
+                    line: status_tok.line,
+                    msg: format!("Invalid redir status code '{}'", raw),
+                })?
+            }
+            _ => 302,
+        };
+        Ok(RedirConfig { target, status })
+    }
+
+    fn parse_root(&self, cursor: &mut TokenCursor) -> Result<PathBuf> {
+        let first = cursor.expect_word("root directory")?.kind_word();
+        let dir = if first == "*" {
+            cursor.expect_word("root directory")?.kind_word()
+        } else {
+            first
+        };
+        Ok(PathBuf::from(dir))
     }
 
     fn parse_reverse_proxy(
