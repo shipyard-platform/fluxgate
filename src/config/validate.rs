@@ -412,6 +412,27 @@ fn validate_directive(
                 ));
             }
         }
+        Directive::Redir(redir) => {
+            if redir.target.trim().is_empty() {
+                return Err(FluxgateError::ConfigValidation(
+                    "redir target cannot be empty".to_string(),
+                ));
+            }
+            if !matches!(redir.status, 301 | 302 | 303 | 307 | 308) {
+                return Err(FluxgateError::ConfigValidation(format!(
+                    "Invalid redir status code {} (expected one of 301, 302, 303, 307, 308)",
+                    redir.status
+                )));
+            }
+        }
+        Directive::Root(path) => {
+            if path.as_os_str().is_empty() {
+                return Err(FluxgateError::ConfigValidation(
+                    "root directory path cannot be empty".to_string(),
+                ));
+            }
+        }
+        Directive::FileServer => {}
         Directive::SurfaceGuard(sg) => {
             validate_surface_guard(sg)?;
         }
