@@ -1,4 +1,5 @@
 pub mod error_envelope;
+pub mod gfeature;
 pub mod oidc_jwks;
 pub mod rate_limit;
 pub mod surface_guard;
