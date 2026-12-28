@@ -1128,11 +1128,12 @@ impl Parser {
             Some(TokenKind::Word(_)) => {
                 let status_tok = cursor.next().unwrap();
                 let raw = status_tok.kind_word();
-                raw.parse::<u16>().map_err(|_| FluxgateError::ConfigSyntax {
-                    file: status_tok.file,
-                    line: status_tok.line,
-                    msg: format!("Invalid redir status code '{}'", raw),
-                })?
+                raw.parse::<u16>()
+                    .map_err(|_| FluxgateError::ConfigSyntax {
+                        file: status_tok.file,
+                        line: status_tok.line,
+                        msg: format!("Invalid redir status code '{}'", raw),
+                    })?
             }
             _ => 302,
         };
