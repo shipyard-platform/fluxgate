@@ -874,18 +874,7 @@ impl Parser {
                     directives.push(Directive::OtelTrace(ot));
                 }
                 "respond" => {
-                    let body = cursor.expect_word("respond body")?.kind_word();
-                    let status = if let Some(TokenKind::Word(s)) = cursor.peek_kind() {
-                        if let Ok(code) = s.parse::<u16>() {
-                            cursor.next();
-                            code
-                        } else {
-                            200
-                        }
-                    } else {
-                        200
-                    };
-                    directives.push(Directive::Respond(RespondConfig { body, status }));
+                    directives.push(Directive::Respond(self.parse_respond(cursor)?));
                 }
                 "redir" => {
                     directives.push(Directive::Redir(self.parse_redir(cursor)?));
@@ -895,6 +884,9 @@ impl Parser {
                 }
                 "file_server" => {
                     directives.push(Directive::FileServer);
+                }
+                "encode" => {
+                    directives.push(Directive::Encode(self.parse_encode(cursor, &tok)?));
                 }
                 other => {
                     return Err(FluxgateError::ConfigSyntax {
@@ -918,15 +910,18 @@ impl Parser {
         let mut paths = Vec::new();
         let mut headers = Vec::new();
         let mut cookies = Vec::new();
+        let mut remote_ips = Vec::new();
 
         fn parse_matcher_clause(
-            matcher_type: &str,
+            matcher_tok: &Token,
             cursor: &mut TokenCursor,
             paths: &mut Vec<String>,
             headers: &mut Vec<HeaderMatcher>,
             cookies: &mut Vec<CookieMatcher>,
+            remote_ips: &mut Vec<String>,
         ) -> Result<()> {
-            match matcher_type {
+            let matcher_type = matcher_tok.kind_word();
+            match matcher_type.as_str() {
                 "path" => {
                     while let Some(k) = cursor.peek_kind() {
                         if *k == TokenKind::Newline || *k == TokenKind::CloseBrace {
@@ -972,6 +967,34 @@ impl Parser {
                         });
                     }
                 }
+                "remote_ip" => {
+                    let mut count = 0usize;
+                    while let Some(k) = cursor.peek_kind() {
+                        if *k == TokenKind::Newline || *k == TokenKind::CloseBrace {
+                            break;
+                        }
+                        if let TokenKind::Word(ip_spec) = k {
+                            let ip_spec = ip_spec.clone();
+                            let ip_tok = cursor.next().unwrap();
+                            IpCidr::parse(&ip_spec).map_err(|err| FluxgateError::ConfigSyntax {
+                                file: ip_tok.file,
+                                line: ip_tok.line,
+                                msg: format!("Invalid remote_ip value: {}", err),
+                            })?;
+                            remote_ips.push(ip_spec);
+                            count += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if count == 0 {
+                        return Err(FluxgateError::ConfigSyntax {
+                            file: matcher_tok.file.clone(),
+                            line: matcher_tok.line,
+                            msg: "remote_ip matcher requires at least one IP or CIDR".to_string(),
+                        });
+                    }
+                }
                 _ => {}
             }
             Ok(())
@@ -988,25 +1011,30 @@ impl Parser {
                     cursor.next();
                     continue;
                 }
-                if let TokenKind::Word(w) = k {
-                    let clause = w.clone();
-                    cursor.next();
-                    parse_matcher_clause(&clause, cursor, &mut paths, &mut headers, &mut cookies)?;
+                if matches!(k, TokenKind::Word(_)) {
+                    let clause_tok = cursor.next().unwrap();
+                    parse_matcher_clause(
+                        &clause_tok,
+                        cursor,
+                        &mut paths,
+                        &mut headers,
+                        &mut cookies,
+                        &mut remote_ips,
+                    )?;
                 } else {
                     cursor.next();
                 }
             }
         } else {
-            // single line matcher: @xhttp_root path /split | @canary header X-Canary 1 | @canary cookie canary=1
-            let matcher_type = cursor
-                .expect_word("matcher type (path|header|cookie)")?
-                .kind_word();
+            // single line matcher: @xhttp_root path /split | @canary header X-Canary 1 | @canary cookie canary=1 | @vpn remote_ip 100.64.0.0/10
+            let matcher_tok = cursor.expect_word("matcher type (path|header|cookie|remote_ip)")?;
             parse_matcher_clause(
-                &matcher_type,
+                &matcher_tok,
                 cursor,
                 &mut paths,
                 &mut headers,
                 &mut cookies,
+                &mut remote_ips,
             )?;
         }
 
@@ -1015,6 +1043,7 @@ impl Parser {
             paths,
             headers,
             cookies,
+            remote_ips,
         })
     }
 
@@ -1062,18 +1091,7 @@ impl Parser {
                     }
                 }
                 "respond" => {
-                    let body = cursor.expect_word("respond body")?.kind_word();
-                    let status = if let Some(TokenKind::Word(s)) = cursor.peek_kind() {
-                        if let Ok(code) = s.parse::<u16>() {
-                            cursor.next();
-                            code
-                        } else {
-                            200
-                        }
-                    } else {
-                        200
-                    };
-                    directives.push(Directive::Respond(RespondConfig { body, status }));
+                    directives.push(Directive::Respond(self.parse_respond(cursor)?));
                 }
                 "redir" => {
                     directives.push(Directive::Redir(self.parse_redir(cursor)?));
@@ -1083,6 +1101,9 @@ impl Parser {
                 }
                 "file_server" => {
                     directives.push(Directive::FileServer);
+                }
+                "encode" => {
+                    directives.push(Directive::Encode(self.parse_encode(cursor, &tok)?));
                 }
                 "surface_guard" => {
                     let sg = self.parse_surface_guard(cursor, tok)?;
@@ -1120,6 +1141,71 @@ impl Parser {
             line: tok.line,
             msg: "Unclosed block, expected '}'".to_string(),
         })
+    }
+
+    fn parse_respond(&self, cursor: &mut TokenCursor) -> Result<RespondConfig> {
+        let first = cursor.expect_word("respond body or status code")?;
+        let first_word = first.kind_word();
+        let (body, status) = if let Some(TokenKind::Word(s)) = cursor.peek_kind() {
+            if let Ok(code) = s.parse::<u16>() {
+                cursor.next();
+                (first_word, code)
+            } else {
+                (first_word, 200)
+            }
+        } else if !first.quoted {
+            if let Ok(code) = first_word.parse::<u16>() {
+                if !(100..=599).contains(&code) {
+                    return Err(FluxgateError::ConfigSyntax {
+                        file: first.file,
+                        line: first.line,
+                        msg: format!("Invalid respond status code {}", code),
+                    });
+                }
+                (String::new(), code)
+            } else {
+                (first_word, 200)
+            }
+        } else {
+            (first_word, 200)
+        };
+        Ok(RespondConfig { body, status })
+    }
+
+    fn parse_encode(&self, cursor: &mut TokenCursor, tok: &Token) -> Result<EncodeConfig> {
+        let mut encodings = Vec::new();
+        while let Some(k) = cursor.peek_kind() {
+            if *k == TokenKind::Newline || *k == TokenKind::CloseBrace {
+                break;
+            }
+            if matches!(k, TokenKind::Word(_)) {
+                let enc_tok = cursor.next().unwrap();
+                let raw = enc_tok.kind_word();
+                let enc = CompressionEncoding::parse(&raw).ok_or_else(|| {
+                    FluxgateError::ConfigSyntax {
+                        file: enc_tok.file,
+                        line: enc_tok.line,
+                        msg: format!(
+                            "Unsupported encode algorithm '{}': expected zstd or gzip",
+                            raw
+                        ),
+                    }
+                })?;
+                if !encodings.contains(&enc) {
+                    encodings.push(enc);
+                }
+            } else {
+                break;
+            }
+        }
+        if encodings.is_empty() {
+            return Err(FluxgateError::ConfigSyntax {
+                file: tok.file.clone(),
+                line: tok.line,
+                msg: "encode directive requires at least one encoding (zstd or gzip)".to_string(),
+            });
+        }
+        Ok(EncodeConfig { encodings })
     }
 
     fn parse_redir(&self, cursor: &mut TokenCursor) -> Result<RedirConfig> {
@@ -1165,6 +1251,8 @@ impl Parser {
         };
 
         let mut flush_interval = -1;
+        let mut flush_interval_explicit = false;
+        let mut headers_up = Vec::new();
 
         if cursor.peek_kind() == Some(&TokenKind::OpenBrace) {
             cursor.next(); // consume '{'
@@ -1184,6 +1272,14 @@ impl Parser {
                     "flush_interval" => {
                         let val = cursor.expect_word("flush_interval value")?.kind_word();
                         flush_interval = val.parse::<i32>().unwrap_or(-1);
+                        flush_interval_explicit = true;
+                    }
+                    "header_up" => {
+                        let h_name = cursor.expect_word("header_up header name")?.kind_word();
+                        let h_val = cursor
+                            .expect_word("header_up value or {vault.*}")?
+                            .kind_word();
+                        headers_up.push((h_name, parse_secret_ref(&h_val)));
                     }
                     "rewrite_host" => {
                         let host_val = cursor.expect_word("rewrite_host hostname")?.kind_word();
@@ -1225,8 +1321,10 @@ impl Parser {
         Ok(ReverseProxyConfig {
             upstream,
             flush_interval,
+            flush_interval_explicit,
             transport,
             rewrite_host,
+            headers_up,
         })
     }
 
@@ -2061,6 +2159,7 @@ impl Parser {
         let mut fallback_on_headers = Vec::new();
         let mut headers_up = Vec::new();
         let mut flush_interval = -1;
+        let mut flush_interval_explicit = false;
         let mut health_check = None;
 
         if cursor.peek_kind() == Some(&TokenKind::OpenBrace) {
@@ -2198,6 +2297,7 @@ impl Parser {
                     "flush_interval" => {
                         let val = cursor.expect_word("flush_interval value")?.kind_word();
                         flush_interval = val.parse::<i32>().unwrap_or(-1);
+                        flush_interval_explicit = true;
                     }
                     "transport" => {
                         self.parse_transport_http_block(cursor, &mut transport)?;
@@ -2228,6 +2328,7 @@ impl Parser {
             fallback_on_headers,
             headers_up,
             flush_interval,
+            flush_interval_explicit,
             transport,
             rewrite_host,
             health_check,

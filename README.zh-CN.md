@@ -185,11 +185,13 @@ Fluxgate 精准聚焦高频核心 DSL，杜绝冗余：
 | `tls <cert> <key>` | ✅ 支持 | OpenSSL 现代化加密套件，支持 H2 / HTTP/1.1 ALPN 协商 |
 | `handle_path <prefix> { ... }` | ✅ 支持 | 前缀剥离并隔离路由处理 |
 | `@name { path ... }` / `@name path ...` | ✅ 支持 | 具名路径匹配器（精确匹配与 `*` 通配） |
+| `@name { remote_ip <ip\|cidr...> }` / `@name remote_ip ...` | ✅ 支持 | 纯标准库 IPv4/IPv6 单 IP 与 CIDR 匹配器（可与 `path`/`header`/`cookie` 组合为 AND） |
+| `encode <zstd\|gzip...>` | ✅ 支持 | 站点级/handle 级 Pingora 下行压缩（尊重 `Accept-Encoding` 与 `q` 权重；自动跳过 `h2c`/gRPC/SSE/`flush_interval -1`） |
 | `handle [@matcher] { ... }` | ✅ 支持 | 互斥路由分支执行器 |
 | `rewrite [@matcher] <target>` | ✅ 支持 | 请求路径与 URI 内部重写 |
 | `uri query -<param>` | ✅ 支持 | 动态清洗指定 Query 参数，保留其余合法参数 |
-| `reverse_proxy <tcp\|unix//...> { ... }` | ✅ 支持 | 支持 `flush_interval -1` 与 `versions h2c 2` 零拷贝管道 |
-| `respond "<body>" [status]` | ✅ 支持 | 高性能静态降级与健康检查响应 |
+| `reverse_proxy <tcp\|unix//...> { ... }` | ✅ 支持 | 支持 `header_up`（`{host}` / `{vault.*}`）、`flush_interval -1` 与 `versions h2c 2` 零拷贝管道 |
+| `respond "<body>" [status]` / `respond <status>` | ✅ 支持 | 高性能静态降级、纯状态码简写与健康检查响应 |
 | 未知或未实现指令 | 🛑 严格拒绝 | 启动或检验阶段直接明确定位行号并拦截，杜绝隐式故障 |
 
 ---

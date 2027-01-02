@@ -1,6 +1,6 @@
 use crate::config::{
-    SecretRef, StickyKeySpec, TransportConfig, UpstreamTarget, DEFAULT_CONNECT_TIMEOUT_MS,
-    DEFAULT_READ_TIMEOUT_SECS,
+    CompressionEncoding, EncodeConfig, SecretRef, StickyKeySpec, TransportConfig, UpstreamTarget,
+    DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_READ_TIMEOUT_SECS,
 };
 use crate::filters::{
     build_error_envelope_json, resolve_request_id, AuthOutcome, CompiledErrorEnvelope,
@@ -15,7 +15,9 @@ use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use bytes::Bytes;
 use pingora::http::{RequestHeader, ResponseHeader};
+use pingora::modules::http::compression::ResponseCompression;
 use pingora::prelude::*;
+use pingora::protocols::http::compression::Algorithm as CompressionAlgorithm;
 use pingora::protocols::{TcpKeepalive, ALPN};
 use pingora::proxy::FailToProxy;
 use std::collections::VecDeque;
@@ -63,6 +65,7 @@ pub struct FallbackCandidate {
     pub connect_timeout: Duration,
     pub read_timeout: Duration,
     pub flush_immediately: bool,
+    pub explicit_flush_immediately: bool,
     pub fallback_on_status: Vec<u16>,
     pub fallback_on_headers: Vec<(String, String)>,
 }
@@ -78,6 +81,7 @@ impl FallbackCandidate {
             connect_timeout: Duration::from_millis(up.connect_timeout_ms),
             read_timeout: Duration::from_millis(up.read_timeout_ms),
             flush_immediately: up.flush_immediately,
+            explicit_flush_immediately: up.explicit_flush_immediately,
             fallback_on_status: up.fallback_on_status.clone(),
             fallback_on_headers: up.fallback_on_headers.clone(),
             upstream_ref: up,
@@ -100,6 +104,8 @@ pub struct FluxgateCtx {
     pub connect_timeout: Duration,
     pub read_timeout: Duration,
     pub flush_immediately: bool,
+    pub explicit_flush_immediately: bool,
+    pub encode_enabled: bool,
     pub host: String,
     pub request_id: String,
     pub verified_tenant: Option<String>,
@@ -141,6 +147,8 @@ impl Default for FluxgateCtx {
             connect_timeout: Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS),
             read_timeout: Duration::from_secs(DEFAULT_READ_TIMEOUT_SECS),
             flush_immediately: false,
+            explicit_flush_immediately: false,
+            encode_enabled: false,
             host: String::new(),
             request_id: String::new(),
             verified_tenant: None,
@@ -241,6 +249,14 @@ impl FluxgateProxy {
         body: &str,
     ) -> pingora::Result<bool> {
         let mut resp = ResponseHeader::build(status, Some(2))?;
+        let is_empty_status = status == 204 || status == 304;
+        if body.is_empty() || is_empty_status {
+            if !is_empty_status {
+                resp.insert_header("Content-Length", "0")?;
+            }
+            session.write_response_header(Box::new(resp), true).await?;
+            return Ok(true);
+        }
         let bytes = Bytes::copy_from_slice(body.as_bytes());
         resp.insert_header("Content-Type", "text/plain; charset=utf-8")?;
         resp.insert_header("Content-Length", bytes.len().to_string())?;
@@ -430,6 +446,7 @@ fn activate_hybrid_fallback(
     ctx.connect_timeout = fallback.connect_timeout;
     ctx.read_timeout = fallback.read_timeout;
     ctx.flush_immediately = fallback.flush_immediately;
+    ctx.explicit_flush_immediately = fallback.explicit_flush_immediately;
     ctx.fallback_on_status = fallback.fallback_on_status;
     ctx.fallback_on_headers = fallback.fallback_on_headers;
     ctx.hybrid_upstream_name = Some(fallback.name);
@@ -444,7 +461,174 @@ fn activate_hybrid_fallback(
     if ctx.flush_immediately {
         session.upstream_compression.adjust_level(0);
     }
+    if ctx.encode_enabled && (ctx.transport.h2c || ctx.explicit_flush_immediately) {
+        disable_downstream_compression(session);
+        ctx.encode_enabled = false;
+    }
     true
+}
+
+/// Negotiate the best response compression encoding from the client's `Accept-Encoding`
+/// header against the configured `encode` directive list. Respects RFC 9110 `q` weights,
+/// ignores `q=0` exclusions, and breaks ties using the server's configured order.
+pub fn negotiate_encoding(
+    accept_encoding: Option<&str>,
+    configured: &[CompressionEncoding],
+) -> Option<CompressionEncoding> {
+    let header_val = accept_encoding?.trim();
+    if header_val.is_empty() || configured.is_empty() {
+        return None;
+    }
+
+    let mut explicit_q: Vec<(CompressionEncoding, f32)> = Vec::new();
+    let mut wildcard_q: Option<f32> = None;
+
+    for part in header_val.split(',') {
+        let mut segments = part.split(';');
+        let token = segments.next()?.trim().to_ascii_lowercase();
+        if token.is_empty() {
+            continue;
+        }
+        let mut q = 1.0f32;
+        let mut valid_q = true;
+        for param in segments {
+            let p = param.trim();
+            if let Some((k, v)) = p.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("q") {
+                    match v.trim().parse::<f32>() {
+                        Ok(parsed) if parsed.is_finite() && (0.0..=1.0).contains(&parsed) => {
+                            q = parsed;
+                        }
+                        _ => {
+                            valid_q = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !valid_q {
+            continue;
+        }
+        if token == "*" {
+            wildcard_q = Some(q);
+        } else if let Some(enc) = CompressionEncoding::parse(&token) {
+            explicit_q.push((enc, q));
+        }
+    }
+
+    let mut best: Option<(CompressionEncoding, f32)> = None;
+    for &enc in configured {
+        let q = explicit_q
+            .iter()
+            .find(|(e, _)| *e == enc)
+            .map(|(_, q)| *q)
+            .or(wildcard_q)
+            .unwrap_or(0.0);
+        if q <= 0.0 {
+            continue;
+        }
+        if best.is_none_or(|(_, best_q)| q > best_q) {
+            best = Some((enc, q));
+        }
+    }
+    best.map(|(enc, _)| enc)
+}
+
+fn should_skip_compression_for_response(headers: &http::HeaderMap) -> bool {
+    if headers.get(http::header::CONTENT_ENCODING).is_some() {
+        return true;
+    }
+    if let Some(ct) = headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    {
+        let ct_lower = ct.trim().to_ascii_lowercase();
+        if ct_lower.starts_with("text/event-stream") || ct_lower.starts_with("application/grpc") {
+            return true;
+        }
+    }
+    if let Some(cc) = headers
+        .get(http::header::CACHE_CONTROL)
+        .and_then(|v| v.to_str().ok())
+    {
+        if cc
+            .split(',')
+            .any(|d| d.trim().eq_ignore_ascii_case("no-transform"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn enable_downstream_compression(session: &mut Session, encode_cfg: &EncodeConfig) -> bool {
+    let accept_enc = session
+        .req_header()
+        .headers
+        .get(http::header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok());
+    let Some(chosen) = negotiate_encoding(accept_enc, &encode_cfg.encodings) else {
+        return false;
+    };
+    let (algo, level) = match chosen {
+        CompressionEncoding::Zstd => (CompressionAlgorithm::Zstd, 3),
+        CompressionEncoding::Gzip => (CompressionAlgorithm::Gzip, 6),
+    };
+    let Some(comp) = session
+        .downstream_modules_ctx
+        .get_mut::<ResponseCompression>()
+    else {
+        return false;
+    };
+    if !comp.is_header_phase() {
+        return false;
+    }
+    comp.adjust_level(0);
+    comp.adjust_algorithm_level(algo, level);
+    if let Ok(mut syn_req) = RequestHeader::build("GET", b"/", None) {
+        if syn_req
+            .insert_header(http::header::ACCEPT_ENCODING, chosen.as_str())
+            .is_ok()
+        {
+            comp.request_filter(&syn_req);
+            return true;
+        }
+    }
+    comp.adjust_level(0);
+    false
+}
+
+fn disable_downstream_compression(session: &mut Session) {
+    if let Some(comp) = session
+        .downstream_modules_ctx
+        .get_mut::<ResponseCompression>()
+    {
+        if comp.is_header_phase() {
+            comp.adjust_level(0);
+        }
+    }
+}
+
+pub fn resolve_header_up_value(
+    h_ref: &SecretRef,
+    host: &str,
+    secret_store: Option<&SecretStore>,
+) -> Option<String> {
+    let raw = if let Some(store) = secret_store {
+        store.resolve_secret_ref(h_ref).ok().map(|z| z.to_string())
+    } else {
+        match h_ref {
+            SecretRef::Literal(s) => Some(s.clone()),
+            SecretRef::Env(var) => std::env::var(var).ok(),
+            SecretRef::Vault { .. } => None,
+        }
+    }?;
+    if matches!(h_ref, SecretRef::Literal(_)) && raw.contains("{host}") {
+        Some(raw.replace("{host}", host))
+    } else {
+        Some(raw)
+    }
 }
 
 #[async_trait]
@@ -472,9 +656,13 @@ impl ProxyHttp for FluxgateProxy {
         let req_headers = session.req_header().headers.clone();
         let req_id = resolve_request_id(&req_headers);
         ctx.request_id = req_id.clone();
+        let client_ip_addr = session
+            .client_addr()
+            .and_then(|a| a.as_inet())
+            .map(|inet| inet.ip());
 
         // Snapshot route decision & filter handles without holding ArcSwap guard across `.await`.
-        let (site_oidc, site_rl, site_ee, site_otel, route_policy, resolution) = {
+        let (site_oidc, site_rl, site_ee, site_otel, site_encode, route_policy, resolution) = {
             let router = self.router.load();
             match router.find_site(&host) {
                 Some(site) => (
@@ -482,12 +670,30 @@ impl ProxyHttp for FluxgateProxy {
                     site.rate_limit.clone(),
                     site.error_envelope.clone(),
                     site.otel_trace.clone(),
-                    site.matched_route_policy(&original_uri, Some(&req_headers)),
-                    site.resolve_with_headers(&original_uri, Some(&req_headers)),
+                    site.encode.clone(),
+                    site.matched_route_policy_with_context(
+                        &original_uri,
+                        Some(&req_headers),
+                        client_ip_addr,
+                    ),
+                    site.resolve_with_context(&original_uri, Some(&req_headers), client_ip_addr),
                 ),
-                None => (None, None, None, None, None, RouteResolution::NotFound),
+                None => (
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    RouteResolution::NotFound,
+                ),
             }
         };
+
+        let encode_policy = route_policy
+            .as_ref()
+            .and_then(|p| p.encode.clone())
+            .or(site_encode);
 
         let otel_policy = route_policy
             .as_ref()
@@ -672,6 +878,9 @@ impl ProxyHttp for FluxgateProxy {
             }
             RouteResolution::FileServer { root, path } => {
                 ctx.route_label = "file_server";
+                if let Some(enc) = &encode_policy {
+                    ctx.encode_enabled = enable_downstream_compression(session, enc);
+                }
                 Self::send_file_response(session, &root, &path).await
             }
             RouteResolution::NotFound => {
@@ -693,8 +902,10 @@ impl ProxyHttp for FluxgateProxy {
             RouteResolution::Proxy {
                 upstream,
                 flush_immediately,
+                explicit_flush_immediately,
                 transport,
                 rewrite_host,
+                headers_up,
                 new_uri,
             } => {
                 ctx.route_label = match &upstream {
@@ -712,12 +923,19 @@ impl ProxyHttp for FluxgateProxy {
                 if flush_immediately {
                     session.upstream_compression.adjust_level(0);
                 }
+                if let Some(enc) = &encode_policy {
+                    if !transport.h2c && !explicit_flush_immediately {
+                        ctx.encode_enabled = enable_downstream_compression(session, enc);
+                    }
+                }
                 ctx.upstream = Some(upstream);
                 ctx.transport = transport;
                 ctx.rewrite_host = rewrite_host;
+                ctx.headers_up = headers_up;
                 ctx.connect_timeout = Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS);
                 ctx.read_timeout = rw_timeout;
                 ctx.flush_immediately = flush_immediately;
+                ctx.explicit_flush_immediately = explicit_flush_immediately;
                 Ok(false)
             }
             RouteResolution::HybridProxy { pool, new_uri } => {
@@ -746,6 +964,11 @@ impl ProxyHttp for FluxgateProxy {
                 session.set_keepalive(Some(chosen.transport.idle_timeout_secs));
                 if chosen.flush_immediately {
                     session.upstream_compression.adjust_level(0);
+                }
+                if let Some(enc) = &encode_policy {
+                    if !chosen.transport.h2c && !chosen.explicit_flush_immediately {
+                        ctx.encode_enabled = enable_downstream_compression(session, enc);
+                    }
                 }
 
                 let method = session.req_header().method.as_str();
@@ -789,6 +1012,7 @@ impl ProxyHttp for FluxgateProxy {
                 ctx.connect_timeout = Duration::from_millis(chosen.connect_timeout_ms);
                 ctx.read_timeout = rw_timeout;
                 ctx.flush_immediately = chosen.flush_immediately;
+                ctx.explicit_flush_immediately = chosen.explicit_flush_immediately;
                 ctx.hybrid_upstream_name = Some(chosen.name.clone());
                 ctx.fallback_on_status = chosen.fallback_on_status.clone();
                 ctx.fallback_on_headers = chosen.fallback_on_headers.clone();
@@ -873,21 +1097,6 @@ impl ProxyHttp for FluxgateProxy {
             upstream_request.insert_header("Host", &ctx.host)?;
         }
 
-        for (h_name, h_ref) in &ctx.headers_up {
-            let resolved_opt = if let Some(store) = &self.secret_store {
-                store.resolve_secret_ref(h_ref).ok().map(|z| z.to_string())
-            } else {
-                match h_ref {
-                    SecretRef::Literal(s) => Some(s.clone()),
-                    SecretRef::Env(var) => std::env::var(var).ok(),
-                    SecretRef::Vault { .. } => None,
-                }
-            };
-            if let Some(val) = resolved_opt {
-                upstream_request.insert_header(h_name.clone(), val)?;
-            }
-        }
-
         if let Some(client_addr) = session.client_addr() {
             if let Some(inet) = client_addr.as_inet() {
                 upstream_request.insert_header("X-Forwarded-For", inet.ip().to_string())?;
@@ -901,6 +1110,15 @@ impl ProxyHttp for FluxgateProxy {
             "http"
         };
         upstream_request.insert_header("X-Forwarded-Proto", proto)?;
+
+        for (h_name, h_ref) in &ctx.headers_up {
+            if let Some(val) =
+                resolve_header_up_value(h_ref, &ctx.host, self.secret_store.as_deref())
+            {
+                upstream_request.insert_header(h_name.clone(), val)?;
+            }
+        }
+
         telemetry::inject_upstream_headers(&ctx.trace_span, upstream_request);
         Ok(())
     }
@@ -963,6 +1181,15 @@ impl ProxyHttp for FluxgateProxy {
                 ErrorType::HTTPStatus(status),
                 "Normalized non-JSON upstream error to Core API v1 envelope",
             ));
+        }
+
+        if ctx.encode_enabled
+            && (ctx.transport.h2c
+                || ctx.explicit_flush_immediately
+                || should_skip_compression_for_response(&upstream_response.headers))
+        {
+            disable_downstream_compression(session);
+            ctx.encode_enabled = false;
         }
 
         Ok(())

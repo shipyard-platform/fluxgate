@@ -185,11 +185,13 @@ Fluxgate focuses strictly on high-frequency core DSL directives without bloat:
 | `tls <cert> <key>` | ✅ Supported | Modern OpenSSL cipher suites with H2 / HTTP/1.1 ALPN negotiation |
 | `handle_path <prefix> { ... }` | ✅ Supported | Strips prefix and isolates route handling |
 | `@name { path ... }` / `@name path ...` | ✅ Supported | Named path matchers (exact match and `*` wildcard) |
+| `@name { remote_ip <ip\|cidr...> }` / `@name remote_ip ...` | ✅ Supported | Pure-std IPv4/IPv6 single-IP and CIDR matcher (AND with `path`/`header`/`cookie`) |
+| `encode <zstd\|gzip...>` | ✅ Supported | Site-level or handle-level Pingora downstream compression (`Accept-Encoding` & `q` aware; skips `h2c`/gRPC/SSE/`flush_interval -1`) |
 | `handle [@matcher] { ... }` | ✅ Supported | Mutually exclusive route branch executor |
 | `rewrite [@matcher] <target>` | ✅ Supported | Internal request path and URI rewrite |
 | `uri query -<param>` | ✅ Supported | Dynamically strips specified query parameter while keeping others |
-| `reverse_proxy <tcp\|unix//...> { ... }` | ✅ Supported | Supports `flush_interval -1` and `versions h2c 2` zero-copy pipeline |
-| `respond "<body>" [status]` | ✅ Supported | High-performance static fallback and health check responses |
+| `reverse_proxy <tcp\|unix//...> { ... }` | ✅ Supported | Supports `header_up` (`{host}` / `{vault.*}`), `flush_interval -1`, and `versions h2c 2` zero-copy pipeline |
+| `respond "<body>" [status]` / `respond <status>` | ✅ Supported | High-performance static fallback, bare status shorthand, and health check responses |
 | Unknown or unimplemented directives | 🛑 Strictly Rejected | Fails fast at startup/validation with exact line numbers to prevent silent misbehavior |
 
 ---

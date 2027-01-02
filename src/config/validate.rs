@@ -215,6 +215,14 @@ fn validate_site(
                 )));
             }
         }
+        for ip_spec in &m.remote_ips {
+            IpCidr::parse(ip_spec).map_err(|err| {
+                FluxgateError::ConfigValidation(format!(
+                    "Invalid remote_ip '{}' in matcher '{}': {}",
+                    ip_spec, m.name, err
+                ))
+            })?;
+        }
     }
     let matcher_names: HashSet<&str> = site.matchers.iter().map(|m| m.name.as_str()).collect();
 
@@ -399,6 +407,12 @@ fn validate_directive(
             if let Some(rh) = &rp.rewrite_host {
                 validate_rewrite_host(rh, strict_gitops)?;
             }
+            validate_headers_up(
+                "reverse_proxy",
+                &rp.headers_up,
+                vault_aliases,
+                strict_gitops,
+            )?;
             validate_transport(&rp.transport)?;
         }
         Directive::HybridProxy(hp) => {
@@ -433,6 +447,13 @@ fn validate_directive(
             }
         }
         Directive::FileServer => {}
+        Directive::Encode(enc) => {
+            if enc.encodings.is_empty() {
+                return Err(FluxgateError::ConfigValidation(
+                    "encode directive requires at least one encoding (zstd or gzip)".to_string(),
+                ));
+            }
+        }
         Directive::SurfaceGuard(sg) => {
             validate_surface_guard(sg)?;
         }
@@ -889,25 +910,12 @@ fn validate_hybrid_proxy(
                 )));
             }
         }
-        for (h_name, h_ref) in &up.headers_up {
-            if h_name.trim().is_empty() || h_name.chars().any(char::is_whitespace) {
-                return Err(FluxgateError::ConfigValidation(format!(
-                    "hybrid upstream '{}' invalid header_up name '{}'",
-                    up.name, h_name
-                )));
-            }
-            let is_auth_header = h_name.eq_ignore_ascii_case("authorization")
-                || h_name.to_ascii_lowercase().contains("token")
-                || h_name.to_ascii_lowercase().contains("secret")
-                || h_name.to_ascii_lowercase().contains("key");
-            validate_secret_ref(
-                &format!("hybrid_proxy.upstream.{}.header_up.{}", up.name, h_name),
-                h_ref,
-                is_auth_header,
-                vault_aliases,
-                strict_gitops,
-            )?;
-        }
+        validate_headers_up(
+            &format!("hybrid_proxy.upstream.{}", up.name),
+            &up.headers_up,
+            vault_aliases,
+            strict_gitops,
+        )?;
 
         total_weight += u64::from(up.weight);
         if up.role == HybridUpstreamRole::Fallback {
@@ -922,6 +930,34 @@ fn validate_hybrid_proxy(
         ));
     }
 
+    Ok(())
+}
+
+fn validate_headers_up(
+    ctx: &str,
+    headers_up: &[(String, SecretRef)],
+    vault_aliases: &HashSet<&str>,
+    strict_gitops: bool,
+) -> Result<()> {
+    for (h_name, h_ref) in headers_up {
+        if h_name.trim().is_empty() || h_name.chars().any(char::is_whitespace) {
+            return Err(FluxgateError::ConfigValidation(format!(
+                "{} invalid header_up name '{}'",
+                ctx, h_name
+            )));
+        }
+        let is_auth_header = h_name.eq_ignore_ascii_case("authorization")
+            || h_name.to_ascii_lowercase().contains("token")
+            || h_name.to_ascii_lowercase().contains("secret")
+            || h_name.to_ascii_lowercase().contains("key");
+        validate_secret_ref(
+            &format!("{}.header_up.{}", ctx, h_name),
+            h_ref,
+            is_auth_header,
+            vault_aliases,
+            strict_gitops,
+        )?;
+    }
     Ok(())
 }
 

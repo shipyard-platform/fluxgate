@@ -161,12 +161,158 @@ pub struct CookieMatcher {
     pub value: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IpCidr {
+    V4 { network: u32, prefix: u8 },
+    V6 { network: u128, prefix: u8 },
+}
+
+impl IpCidr {
+    pub fn parse(raw: &str) -> std::result::Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("empty IP or CIDR".to_string());
+        }
+        let (addr_str, prefix_opt) = match trimmed.split_once('/') {
+            Some((addr, prefix)) => {
+                if prefix.contains('/') {
+                    return Err(format!("invalid CIDR '{}': multiple '/' separators", raw));
+                }
+                (addr, Some(prefix))
+            }
+            None => (trimmed, None),
+        };
+        let ip: std::net::IpAddr = addr_str
+            .parse()
+            .map_err(|e| format!("invalid IP address '{}': {}", raw, e))?;
+        match ip {
+            std::net::IpAddr::V4(v4) => {
+                let prefix = match prefix_opt {
+                    Some(p) => {
+                        let bits = p
+                            .parse::<u8>()
+                            .map_err(|_| format!("invalid IPv4 CIDR prefix in '{}'", raw))?;
+                        if bits > 32 {
+                            return Err(format!(
+                                "IPv4 CIDR prefix out of range (0..=32) in '{}'",
+                                raw
+                            ));
+                        }
+                        bits
+                    }
+                    None => 32,
+                };
+                let mask = if prefix == 0 {
+                    0u32
+                } else {
+                    u32::MAX << (32 - prefix)
+                };
+                Ok(Self::V4 {
+                    network: u32::from(v4) & mask,
+                    prefix,
+                })
+            }
+            std::net::IpAddr::V6(v6) => {
+                let prefix = match prefix_opt {
+                    Some(p) => {
+                        let bits = p
+                            .parse::<u8>()
+                            .map_err(|_| format!("invalid IPv6 CIDR prefix in '{}'", raw))?;
+                        if bits > 128 {
+                            return Err(format!(
+                                "IPv6 CIDR prefix out of range (0..=128) in '{}'",
+                                raw
+                            ));
+                        }
+                        bits
+                    }
+                    None => 128,
+                };
+                let mask = if prefix == 0 {
+                    0u128
+                } else {
+                    u128::MAX << (128 - prefix)
+                };
+                Ok(Self::V6 {
+                    network: u128::from(v6) & mask,
+                    prefix,
+                })
+            }
+        }
+    }
+
+    pub fn contains(&self, ip: std::net::IpAddr) -> bool {
+        match (self, ip) {
+            (Self::V4 { network, prefix }, std::net::IpAddr::V4(v4)) => {
+                let mask = if *prefix == 0 {
+                    0u32
+                } else {
+                    u32::MAX << (32 - *prefix)
+                };
+                (u32::from(v4) & mask) == *network
+            }
+            (Self::V4 { network, prefix }, std::net::IpAddr::V6(v6)) => {
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    let mask = if *prefix == 0 {
+                        0u32
+                    } else {
+                        u32::MAX << (32 - *prefix)
+                    };
+                    (u32::from(v4) & mask) == *network
+                } else {
+                    false
+                }
+            }
+            (Self::V6 { network, prefix }, std::net::IpAddr::V6(v6)) => {
+                let mask = if *prefix == 0 {
+                    0u128
+                } else {
+                    u128::MAX << (128 - *prefix)
+                };
+                (u128::from(v6) & mask) == *network
+            }
+            (Self::V6 { .. }, std::net::IpAddr::V4(_)) => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct NamedMatcher {
     pub name: String,
     pub paths: Vec<String>,
     pub headers: Vec<HeaderMatcher>,
     pub cookies: Vec<CookieMatcher>,
+    pub remote_ips: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CompressionEncoding {
+    Zstd,
+    Gzip,
+}
+
+impl CompressionEncoding {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Zstd => "zstd",
+            Self::Gzip => "gzip",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        if raw.eq_ignore_ascii_case("zstd") {
+            Some(Self::Zstd)
+        } else if raw.eq_ignore_ascii_case("gzip") {
+            Some(Self::Gzip)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodeConfig {
+    pub encodings: Vec<CompressionEncoding>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -192,6 +338,7 @@ pub enum Directive {
     Redir(RedirConfig),
     Root(PathBuf),
     FileServer,
+    Encode(EncodeConfig),
     SurfaceGuard(SurfaceGuardConfig),
     OidcJwks(OidcJwksConfig),
     RateLimit(RateLimitConfig),
@@ -317,8 +464,10 @@ pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 5000;
 pub struct ReverseProxyConfig {
     pub upstream: UpstreamTarget,
     pub flush_interval: i32,
+    pub flush_interval_explicit: bool,
     pub transport: TransportConfig,
     pub rewrite_host: Option<String>,
+    pub headers_up: Vec<(String, SecretRef)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -425,6 +574,7 @@ pub struct HybridUpstreamConfig {
     pub fallback_on_headers: Vec<(String, String)>,
     pub headers_up: Vec<(String, SecretRef)>,
     pub flush_interval: i32,
+    pub flush_interval_explicit: bool,
     pub transport: TransportConfig,
     pub rewrite_host: Option<String>,
     pub health_check: Option<HybridHealthCheckConfig>,
