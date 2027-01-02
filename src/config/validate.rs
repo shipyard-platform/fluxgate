@@ -407,7 +407,12 @@ fn validate_directive(
             if let Some(rh) = &rp.rewrite_host {
                 validate_rewrite_host(rh, strict_gitops)?;
             }
-            validate_headers_up("reverse_proxy", &rp.headers_up, vault_aliases, strict_gitops)?;
+            validate_headers_up(
+                "reverse_proxy",
+                &rp.headers_up,
+                vault_aliases,
+                strict_gitops,
+            )?;
             validate_transport(&rp.transport)?;
         }
         Directive::HybridProxy(hp) => {

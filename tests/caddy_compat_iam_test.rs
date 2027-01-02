@@ -142,7 +142,11 @@ fn test_remote_ip_invalid_cidr_fails_with_file_and_line() {
     )
     .unwrap();
     let err = load_config(&cfg_path_v6).unwrap_err().to_string();
-    assert!(err.contains("0..=128"), "Expected IPv6 range message: {}", err);
+    assert!(
+        err.contains("0..=128"),
+        "Expected IPv6 range message: {}",
+        err
+    );
 
     let cfg_path_empty = dir.path().join("empty-ip.conf");
     fs::write(
@@ -397,7 +401,11 @@ iam.svc.plus {
 
     // Reject empty encode directive
     let empty_enc = dir.path().join("empty-encode.conf");
-    fs::write(&empty_enc, "iam.svc.plus {\n    encode\n    respond 200\n}\n").unwrap();
+    fs::write(
+        &empty_enc,
+        "iam.svc.plus {\n    encode\n    respond 200\n}\n",
+    )
+    .unwrap();
     assert!(load_config(&empty_enc).is_err());
 }
 
