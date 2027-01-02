@@ -21,18 +21,34 @@ pub struct CompiledMatcher {
     pub paths: Vec<String>,
     pub headers: Vec<HeaderMatcher>,
     pub cookies: Vec<CookieMatcher>,
+    pub remote_ips: Vec<IpCidr>,
 }
 
 impl CompiledMatcher {
     fn from_named(m: &NamedMatcher) -> Self {
+        let remote_ips = m
+            .remote_ips
+            .iter()
+            .filter_map(|raw| IpCidr::parse(raw).ok())
+            .collect();
         Self {
             paths: m.paths.clone(),
             headers: m.headers.clone(),
             cookies: m.cookies.clone(),
+            remote_ips,
         }
     }
 
     pub fn matches(&self, req_path: &str, headers: Option<&http::HeaderMap>) -> bool {
+        self.matches_with_client_ip(req_path, headers, None)
+    }
+
+    pub fn matches_with_client_ip(
+        &self,
+        req_path: &str,
+        headers: Option<&http::HeaderMap>,
+        client_ip: Option<std::net::IpAddr>,
+    ) -> bool {
         if !self.paths.is_empty() && !paths_match(req_path, &self.paths) {
             return false;
         }
@@ -61,6 +77,14 @@ impl CompiledMatcher {
                 return false;
             }
         }
+        if !self.remote_ips.is_empty() {
+            let Some(ip) = client_ip else {
+                return false;
+            };
+            if !self.remote_ips.iter().any(|cidr| cidr.contains(ip)) {
+                return false;
+            }
+        }
         true
     }
 }
@@ -84,6 +108,7 @@ pub struct CompiledSite {
     pub rate_limit: Option<Arc<CompiledRateLimiter>>,
     pub error_envelope: Option<CompiledErrorEnvelope>,
     pub otel_trace: Option<CompiledOtelTrace>,
+    pub encode: Option<EncodeConfig>,
     pub routes: Vec<CompiledRouteBlock>,
     pub fallback: Option<RespondConfig>,
 }
@@ -105,6 +130,7 @@ pub struct CompiledRouteBlock {
     pub rate_limit: Option<Arc<CompiledRateLimiter>>,
     pub error_envelope: Option<CompiledErrorEnvelope>,
     pub otel_trace: Option<CompiledOtelTrace>,
+    pub encode: Option<EncodeConfig>,
     pub action: RouteAction,
 }
 
@@ -116,6 +142,7 @@ pub struct MatchedRoutePolicy {
     pub rate_limit: Option<Arc<CompiledRateLimiter>>,
     pub error_envelope: Option<CompiledErrorEnvelope>,
     pub otel_trace: Option<CompiledOtelTrace>,
+    pub encode: Option<EncodeConfig>,
 }
 
 #[derive(Debug, Clone)]
@@ -142,8 +169,10 @@ pub enum RouteResolution {
     Proxy {
         upstream: UpstreamTarget,
         flush_immediately: bool,
+        explicit_flush_immediately: bool,
         transport: crate::config::TransportConfig,
         rewrite_host: Option<String>,
+        headers_up: Vec<(String, SecretRef)>,
         new_uri: Option<Uri>,
     },
     HybridProxy {
@@ -219,10 +248,21 @@ impl CompiledRouter {
         original_uri: &Uri,
         headers: Option<&http::HeaderMap>,
     ) -> RouteResolution {
+        self.resolve_with_context(host, original_uri, headers, None)
+    }
+
+    /// Resolve an incoming request with optional headers and client IP (for `remote_ip` matchers).
+    pub fn resolve_with_context(
+        &self,
+        host: &str,
+        original_uri: &Uri,
+        headers: Option<&http::HeaderMap>,
+        client_ip: Option<std::net::IpAddr>,
+    ) -> RouteResolution {
         let Some(site) = self.find_site(host) else {
             return RouteResolution::NotFound;
         };
-        site.resolve_with_headers(original_uri, headers)
+        site.resolve_with_context(original_uri, headers, client_ip)
     }
 }
 
@@ -240,6 +280,7 @@ impl CompiledSite {
         let mut rate_limit: Option<Arc<CompiledRateLimiter>> = None;
         let mut error_envelope: Option<CompiledErrorEnvelope> = None;
         let mut otel_trace: Option<CompiledOtelTrace> = None;
+        let mut encode: Option<EncodeConfig> = None;
         let mut routes = Vec::new();
         let mut fallback = None;
         let mut site_root: Option<PathBuf> = None;
@@ -269,6 +310,9 @@ impl CompiledSite {
                 }
                 Directive::OtelTrace(ot) => {
                     otel_trace = Some(CompiledOtelTrace::compile(ot));
+                }
+                Directive::Encode(enc) => {
+                    encode = Some(enc.clone());
                 }
                 Directive::Rewrite { matcher, target } => {
                     let compiled_matcher = matcher
@@ -324,6 +368,7 @@ impl CompiledSite {
                         rate_limit: None,
                         error_envelope: None,
                         otel_trace: None,
+                        encode: None,
                         action: RouteAction::ReverseProxy(rp.clone()),
                     });
                 }
@@ -342,6 +387,7 @@ impl CompiledSite {
                         rate_limit: None,
                         error_envelope: None,
                         otel_trace: None,
+                        encode: None,
                         action: RouteAction::HybridProxy(Arc::new(
                             CompiledHybridPool::compile_with_id(hp, pool_id),
                         )),
@@ -361,6 +407,7 @@ impl CompiledSite {
                         rate_limit: None,
                         error_envelope: None,
                         otel_trace: None,
+                        encode: None,
                         action: RouteAction::Redir(redir.clone()),
                     });
                 }
@@ -375,6 +422,7 @@ impl CompiledSite {
                         rate_limit: None,
                         error_envelope: None,
                         otel_trace: None,
+                        encode: None,
                         action: RouteAction::FileServer {
                             root: site_root.clone().unwrap_or_else(|| PathBuf::from(".")),
                         },
@@ -396,19 +444,29 @@ impl CompiledSite {
             rate_limit,
             error_envelope,
             otel_trace,
+            encode,
             routes,
             fallback,
         }
     }
 
     pub fn resolve(&self, original_uri: &Uri) -> RouteResolution {
-        self.resolve_with_headers(original_uri, None)
+        self.resolve_with_context(original_uri, None, None)
     }
 
     pub fn resolve_with_headers(
         &self,
         original_uri: &Uri,
         headers: Option<&http::HeaderMap>,
+    ) -> RouteResolution {
+        self.resolve_with_context(original_uri, headers, None)
+    }
+
+    pub fn resolve_with_context(
+        &self,
+        original_uri: &Uri,
+        headers: Option<&http::HeaderMap>,
+        client_ip: Option<std::net::IpAddr>,
     ) -> RouteResolution {
         // Step 0: Site-level surface_guard evaluates BEFORE rewrites or upstream selection.
         if let Some(guard) = &self.surface_guard {
@@ -427,7 +485,7 @@ impl CompiledSite {
         // Step 1: Apply top-level rewrites (e.g. `rewrite @xhttp_root /split/`)
         for rw in &self.pre_rewrites {
             let matched = match &rw.matcher {
-                Some(m) => m.matches(&current_path, headers),
+                Some(m) => m.matches_with_client_ip(&current_path, headers, client_ip),
                 None => true,
             };
             if matched && current_path != rw.target {
@@ -443,7 +501,7 @@ impl CompiledSite {
                     path_matches_pattern(&current_path, prefix)
                 }
                 RouteBlockKind::Handle { matcher } => match matcher {
-                    Some(m) => m.matches(&current_path, headers),
+                    Some(m) => m.matches_with_client_ip(&current_path, headers, client_ip),
                     None => true,
                 },
             };
@@ -497,8 +555,11 @@ impl CompiledSite {
                     return RouteResolution::Proxy {
                         upstream: rp.upstream.clone(),
                         flush_immediately: rp.flush_interval < 0,
+                        explicit_flush_immediately: rp.flush_interval_explicit
+                            && rp.flush_interval < 0,
                         transport: rp.transport.clone(),
                         rewrite_host: rp.rewrite_host.clone(),
+                        headers_up: rp.headers_up.clone(),
                         new_uri,
                     };
                 }
@@ -552,10 +613,19 @@ impl CompiledSite {
         original_uri: &Uri,
         headers: Option<&http::HeaderMap>,
     ) -> Option<MatchedRoutePolicy> {
+        self.matched_route_policy_with_context(original_uri, headers, None)
+    }
+
+    pub fn matched_route_policy_with_context(
+        &self,
+        original_uri: &Uri,
+        headers: Option<&http::HeaderMap>,
+        client_ip: Option<std::net::IpAddr>,
+    ) -> Option<MatchedRoutePolicy> {
         let mut current_path = original_uri.path().to_string();
         for rw in &self.pre_rewrites {
             let matched = match &rw.matcher {
-                Some(m) => m.matches(&current_path, headers),
+                Some(m) => m.matches_with_client_ip(&current_path, headers, client_ip),
                 None => true,
             };
             if matched && current_path != rw.target {
@@ -569,7 +639,7 @@ impl CompiledSite {
                     path_matches_pattern(&current_path, prefix)
                 }
                 RouteBlockKind::Handle { matcher } => match matcher {
-                    Some(m) => m.matches(&current_path, headers),
+                    Some(m) => m.matches_with_client_ip(&current_path, headers, client_ip),
                     None => true,
                 },
             };
@@ -586,6 +656,7 @@ impl CompiledSite {
                 rate_limit: route.rate_limit.clone(),
                 error_envelope: route.error_envelope.clone(),
                 otel_trace: route.otel_trace.clone(),
+                encode: route.encode.clone(),
             });
         }
 
@@ -643,6 +714,7 @@ fn compile_block(
     let mut rate_limit: Option<Arc<CompiledRateLimiter>> = None;
     let mut error_envelope: Option<CompiledErrorEnvelope> = None;
     let mut otel_trace: Option<CompiledOtelTrace> = None;
+    let mut encode: Option<EncodeConfig> = None;
     let mut local_root: Option<PathBuf> = site_root.map(Path::to_path_buf);
     let mut action = None;
 
@@ -669,6 +741,9 @@ fn compile_block(
             }
             Directive::OtelTrace(ot) => {
                 otel_trace = Some(CompiledOtelTrace::compile(ot));
+            }
+            Directive::Encode(enc) => {
+                encode = Some(enc.clone());
             }
             Directive::ReverseProxy(rp) => action = Some(RouteAction::ReverseProxy(rp.clone())),
             Directive::HybridProxy(hp) => {
@@ -703,6 +778,7 @@ fn compile_block(
         rate_limit,
         error_envelope,
         otel_trace,
+        encode,
         action: act,
     })
 }

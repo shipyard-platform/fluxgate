@@ -13,6 +13,7 @@ pub struct Token {
     pub kind: TokenKind,
     pub line: usize,
     pub file: PathBuf,
+    pub quoted: bool,
 }
 
 pub struct Lexer<'a> {
@@ -43,6 +44,7 @@ impl<'a> Lexer<'a> {
                         kind: TokenKind::Newline,
                         line: self.line,
                         file: self.file.clone(),
+                        quoted: false,
                     });
                     self.line += 1;
                     self.chars.next();
@@ -62,12 +64,14 @@ impl<'a> Lexer<'a> {
                             kind: TokenKind::Word(placeholder),
                             line: self.line,
                             file: self.file.clone(),
+                            quoted: false,
                         });
                     } else {
                         tokens.push(Token {
                             kind: TokenKind::OpenBrace,
                             line: self.line,
                             file: self.file.clone(),
+                            quoted: false,
                         });
                         self.chars.next();
                     }
@@ -77,6 +81,7 @@ impl<'a> Lexer<'a> {
                         kind: TokenKind::CloseBrace,
                         line: self.line,
                         file: self.file.clone(),
+                        quoted: false,
                     });
                     self.chars.next();
                 }
@@ -86,6 +91,7 @@ impl<'a> Lexer<'a> {
                         kind: TokenKind::Word(word),
                         line: self.line,
                         file: self.file.clone(),
+                        quoted: true,
                     });
                 }
                 _ => {
@@ -95,6 +101,7 @@ impl<'a> Lexer<'a> {
                             kind: TokenKind::Word(word),
                             line: self.line,
                             file: self.file.clone(),
+                            quoted: false,
                         });
                     }
                 }
@@ -104,9 +111,9 @@ impl<'a> Lexer<'a> {
         tokens
     }
 
-    /// Attempt to read an inline placeholder like `{vault.dns.cf_api_token}` or `{env.VAULT_ADDR}`.
-    /// Only matches if `{` is immediately followed by non-whitespace, non-`{`, non-`}`, non-`#`
-    /// characters containing at least one `.` and closed by `}` on the same line.
+    /// Attempt to read an inline placeholder like `{vault.dns.cf_api_token}`, `{env.VAULT_ADDR}`,
+    /// or `{host}`. Matches `{...}` on a single line with no whitespace/`{`/`#`, containing at
+    /// least one `.` or equal to `{host}`.
     fn try_read_placeholder(&mut self) -> Option<String> {
         let mut lookahead = self.chars.clone();
         if lookahead.next()? != '{' {
@@ -137,7 +144,7 @@ impl<'a> Lexer<'a> {
             buf.push(ch);
         }
 
-        if closed && inner_len > 0 && has_dot {
+        if closed && inner_len > 0 && (has_dot || buf == "{host}") {
             for _ in 0..consumed {
                 self.chars.next();
             }
